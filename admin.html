@@ -380,7 +380,7 @@
   // ======================================================
   // ✅ 追加(2)：キャッシュ（差分追加）設定
   // ======================================================
-  const ADMIN_CACHE_VER = "adminCache_v1";
+  const ADMIN_CACHE_VER = "adminCache_v2_sqlite_20261222";
 
   const $ = (id) => document.getElementById(id);
 
@@ -717,6 +717,7 @@
     ],
 
     reject: [
+      "/api/admin/reject",
       "/api/reject",
       "/api/reject_pending",
       "/api/rejectPending",
@@ -726,6 +727,7 @@
     ],
 
     del: [
+      "/api/admin/delete",
       "/api/delete",
       "/api/delete_pending",
       "/api/deletePending",
@@ -827,7 +829,7 @@
       const h = await callAdminWithFallback(API.health, { signal });
       const buildVal = h?.BUILD ?? h?.build ?? h?.version ?? h?.release ?? "-";
       opsBuild.textContent = String(buildVal);
-      opsHealth.textContent = "OK";
+      opsHealth.textContent = h?.storageMode==="live"&&h?.migrationReady===true ? "OK（SQLite連携）" : h?.storageMode==="freeze" ? "メンテナンス中" : "OK";
       healthOk = true;
     } catch(e){
       opsBuild.textContent = "-";
@@ -882,7 +884,9 @@
         text: safeText(x.text ?? x.metaphor ?? x.value ?? ""),
         bucket: (x.bucket ?? x.b ?? null),
         mode: safeText(x.mode ?? x.m ?? ""),
-        likes: (x.likes ?? x.like ?? x.totalLikes ?? 0),
+        likes: (x.totalLikes ?? x.likes ?? x.like ?? 0),
+        totalLikes: x.totalLikes ?? null,
+        likesToday: x.likesToday ?? null,
         penName: safeText(x.penName ?? x.pen ?? x.author ?? ""),
         createdAt: (x.createdAt ?? x.ts ?? x.time ?? x.approvedAt ?? 0),
         scope
@@ -1138,7 +1142,7 @@
     selectedIds = new Set();
     resetPager();
     render();
-    void ensureActiveTabLoaded();
+    void ensureActiveTabLoaded().then(()=>refreshAdminCounts(null));
   }
 
   function render(){
@@ -1172,7 +1176,8 @@
       const metaParts = [];
       const mb = modeBucketLabel(item);
       if (mb) metaParts.push(`<span class="badge">${escapeHtml(mb)}</span>`);
-      metaParts.push(`<span class="badge">likes: ${escapeHtml(item.likes)}</span>`);
+      metaParts.push(`<span class="badge">累計👍${escapeHtml(item.totalLikes ?? item.likes ?? "-")}</span>`);
+      if(item.likesToday!=null)metaParts.push(`<span class="badge">今日👍${escapeHtml(item.likesToday)}</span>`);
       if (item.penName) metaParts.push(`<span class="badge">pen: ${escapeHtml(item.penName)}</span>`);
       const ts = formatTs(item.createdAt);
       if (ts) metaParts.push(`<span class="badge">${escapeHtml(ts)}</span>`);
@@ -1465,6 +1470,39 @@
     }
   }
 
+  let adminCountSequence=0;
+  let adminCountAt=new Map();
+  async function refreshAdminCounts(signal,{force=false}={}){
+    const seq=++adminCountSequence,base=apiBase(),key=adminKey(),tab=activeTab;
+    if(!base||!key)return;
+    const raw=getActiveItemsRaw();
+    const targets=new Map(raw.filter(x=>x?.id&&x?.text).map(x=>[String(x.id),{id:String(x.id),mode:x.mode,bucket:x.bucket,text:x.text}]));
+    const now=Date.now(), filter=[...targets.values()].filter(x=>force||now-Number(adminCountAt.get(base+"|"+x.id)||0)>30000);
+    if(!filter.length)return;
+    const result=new Map();
+    try{
+      for(let i=0;i<filter.length;i+=100){
+        if(signal?.aborted||seq!==adminCountSequence||base!==apiBase()||key!==adminKey()||tab!==activeTab)return;
+        const data=await fetchOK("/api/admin/likes_counts",{method:"POST",admin:true,body:{items:filter.slice(i,i+100)},signal,timeoutMs:30000});
+        for(const row of (data.items||[])){
+          const id=String(row.requestId||"");
+          const total=Number(row.totalLikes),today=Number(row.likesToday);
+          if(targets.has(id)&&Number.isFinite(total)&&Number.isFinite(today)&&total>=0&&today>=0)result.set(id,{totalLikes:total,likesToday:today,likes:total});
+        }
+      }
+      if(signal?.aborted||seq!==adminCountSequence||base!==apiBase()||key!==adminKey()||tab!==activeTab)return;
+      for(const list of [itemsPending,itemsPublic,itemsAllKV,itemsAll,itemsSeedLocal]){
+        for(const item of list||[]){
+          const row=result.get(String(item.id));
+          if(row){Object.assign(item,row);adminCountAt.set(base+"|"+item.id,Date.now());}
+        }
+      }
+      syncCacheAll();render();
+    }catch(e){
+      console.warn("管理画面のいいね集計を更新できませんでした",e?.message||e);
+    }
+  }
+
   // ✅ 更新ボタンの体感速度改善:
   // 一覧更新に必須ではない補助情報（DAU/運用ステータス）は
   // 非同期で裏更新し、一覧描画を先に完了させる。
@@ -1485,16 +1523,14 @@
 
     try{
       if (activeTab === "pending"){
-        const old = (loadCache("pending")?.items) || itemsPending || [];
-        const fresh = await loadPending(signal);
-        itemsPending = mergeById(old, fresh);
+        itemsPending = await loadPending(signal);
         saveCache("pending", itemsPending);
             } else if (activeTab === "public"){
-        await loadPublic(signal, true);
+        await loadPublic(signal, false);
       } else {
         await Promise.all([
           loadPending(signal),
-          loadPublic(signal, true),
+          loadPublic(signal, false),
         ]);
         rebuildAllFromKnownLists();
         saveCache("allkv", itemsAllKV);
@@ -1506,6 +1542,7 @@
 
       // ✅ 補助情報は待たない（遅いAPIに引きずられない）
       void refreshAuxPanels(signal);
+      void refreshAdminCounts(signal,{force:true});
     } catch(e){
       if (e?.status === 403) setPill(pillAdmin, "admin: 403（鍵違い）", false);
       alert(`更新に失敗: ${e.message}`);
@@ -1605,7 +1642,7 @@
       const body = { ids: uniq };
 
       // ✅ 承認API自体は長めに待つ
-      await callAdminFast(API.approve, {
+      const approvedResponse = await callAdminFast(API.approve, {
         method:"POST",
         admin:true,
         body,
@@ -1614,7 +1651,10 @@
       });
 
       // ✅ 差分更新：承認したIDだけローカル反映（全件再読込を避ける）
-      promotePendingItemsToPublic(uniq);
+      const accepted = Array.isArray(approvedResponse?.approved) ? approvedResponse.approved.map(String) : uniq;
+      promotePendingItemsToPublic(accepted);
+      const failures = uniq.filter(id=>!accepted.includes(id));
+      if(failures.length)alert(`承認できなかったネタ：${failures.length}件。更新して確認してください。`);
       // ✅ 操作直後はローカル反映のみで完結（全件再読込を避ける）
       if (activeTab === "all") rebuildAllFromKnownLists();
       void fetchUsageToday(signal);
@@ -1632,39 +1672,9 @@
     }
   }
   async function deletePublicRobust(ids, signal){
-    const uniq = Array.from(new Set(ids)).filter(Boolean);
-
-    for (const id of uniq){
-      const payloads = [
-        { ids: [id], scope: "public" },
-        { ids: [id], scope: "both" },
-        { id, scope: "public" },
-        { key: id, scope: "public" },
-        { ids: [id] },
-        { id },
-        { key: id },
-        { keys: [id], scope: "public" },
-        { keys: [id] },
-      ];
-
-      let deleted = false;
-      let lastErr = null;
-
-      for (const body of payloads){
-        try{
-          await callAdminWithFallback(API.del, { method: "POST", admin: true, body, signal });
-          deleted = true;
-          break;
-        } catch(e){
-          lastErr = e;
-          continue;
-        }
-      }
-
-      if (!deleted){
-        throw (lastErr || new Error("delete(public) failed"));
-      }
-    }
+    const uniq=Array.from(new Set(ids)).filter(Boolean);
+    if(!uniq.length)return;
+    await callAdminWithFallback(API.del,{method:"POST",admin:true,body:{ids:uniq,scope:"public"},signal});
   }
 
   async function deletePublicItems(ids){
@@ -1696,39 +1706,9 @@
   }
 
   async function deletePendingRobust(ids, signal){
-    const uniq = Array.from(new Set(ids)).filter(Boolean);
-
-    for (const id of uniq){
-      const payloads = [
-        { ids: [id], scope: "pending" },
-        { ids: [id], scope: "both" },
-        { id, scope: "pending" },
-        { key: id, scope: "pending" },
-        { ids: [id] },
-        { id },
-        { key: id },
-        { keys: [id], scope: "pending" },
-        { keys: [id] },
-      ];
-
-      let deleted = false;
-      let lastErr = null;
-
-      for (const body of payloads){
-        try{
-          await callAdminWithFallback(API.del, { method: "POST", admin: true, body, signal });
-          deleted = true;
-          break;
-        } catch(e){
-          lastErr = e;
-          continue;
-        }
-      }
-
-      if (!deleted){
-        throw (lastErr || new Error("delete(pending) failed"));
-      }
-    }
+    const uniq=Array.from(new Set(ids)).filter(Boolean);
+    if(!uniq.length)return;
+    await callAdminWithFallback(API.del,{method:"POST",admin:true,body:{ids:uniq,scope:"pending"},signal});
   }
 
   async function rejectAndDeletePending(ids){
@@ -1742,7 +1722,7 @@
       try{
         await callAdminWithFallback(API.reject, { method:"POST", admin:true, body:{ ids }, signal });
       } catch(e){
-        // rejectが無くてもOK
+        if(e?.status!==404)throw e;
       }
 
       const uniq = Array.from(new Set(ids)).filter(Boolean);
@@ -1980,6 +1960,7 @@ async function hofDailyCheck(){
     saveViewSettings();
     resetPager();
     render();
+    if(sortKey==="likes")void refreshAdminCounts(null);
   });
 
   btnClearQ.addEventListener("click", () => {
@@ -2163,3 +2144,4 @@ async function hofDailyCheck(){
 </body>
 </html>
 <!-- # END -->
+

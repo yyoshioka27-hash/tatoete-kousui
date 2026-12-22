@@ -10,7 +10,7 @@
 // =========================
 // ✅ BUILD（反映確認用）
 // =========================
-const BUILD = "2026-04-03_hof_visible_latest_off_v1";
+const BUILD = "2026-12-22_scale1000_live999a9403_v2";
 // =========================
 // ✅ BUILD変更時に古いキャッシュを自動破棄
 // =========================
@@ -634,23 +634,12 @@ function numOrZero(v){
 
 function readMergedTotalLikes(raw){
   if (!raw || typeof raw !== "object") return 0;
-  return Math.max(
-    numOrZero(raw.totalLikes),
-    numOrZero(raw.likes_total),
-    numOrZero(raw.likesTotal),
-    numOrZero(raw.likes),
-    numOrZero(raw?.meta?.likes)
-  );
+  return numOrZero(raw.canonicalTotal ?? raw.totalLikeCount ?? raw.totalLikes ?? raw.likes_total ?? raw.likesTotal ?? raw.total ?? raw.likes ?? raw?.meta?.likes);
 }
 
 function readMergedTodayLikes(raw){
   if (!raw || typeof raw !== "object") return 0;
-  return Math.max(
-    numOrZero(raw.likesToday),
-    numOrZero(raw.likes_today),
-    numOrZero(raw.todayLikes),
-    numOrZero(raw.likes)
-  );
+  return numOrZero(raw.likesToday ?? raw.likes_today ?? raw.todayLikes ?? raw.todayLikeCount ?? raw.displayedLikeCount ?? raw.today ?? raw.likes);
 }
 
 function mergeDisplayItems(items, { mode, bucket } = {}){
@@ -879,6 +868,7 @@ async function fetchPublicMetaphors({ mode, bucket, limit = 1000 }) {
     text: x.text,
     penName: x.penName || null,
     totalLikes: flooredTotal,
+    likes: resolveTodayLikes(mode, bucket, x.text, x.likes),
     hof: !!x.hof || (flooredTotal >= Number(state.hofThreshold || 20))
   };
 });
@@ -1367,6 +1357,15 @@ function getSharedItems(mode, bucket) {
 const publicCache = new Map();
 const publicCacheMeta = new Map();
 const totalLikesFloor = new Map();
+const pendingLikes = new Map();
+const confirmedLikeStorageKey = "confirmed_likes_v3";
+const confirmedLikeTtl = 24 * 60 * 60 * 1000;
+const confirmedLikes = (() => {
+  try {
+    const rows = JSON.parse(localStorage.getItem(confirmedLikeStorageKey) || "[]");
+    return new Map(rows.filter(row => Array.isArray(row) && row[1]?.at > Date.now() - confirmedLikeTtl).slice(-200));
+  } catch { return new Map(); }
+})();
 const hallSnapshotTotals = new Map();
 const PUBLIC_CACHE_TTL_MS = 60 * 1000;
 
@@ -1424,6 +1423,8 @@ function getHallSnapshotTotalLikes(mode, bucket, text){
 
 function resolveDisplayTotalLikes(mode, bucket, text, totalLikes){
   const current = applyTotalLikesFloor({ mode, bucket, text, totalLikes });
+  const confirmed = readConfirmedLike(floorKeyForItem(mode,bucket,text));
+  if(confirmed && Date.now()-confirmed.at<30000)return current;
   const snap = getHallSnapshotTotalLikes(mode, bucket, text);
   if (snap !== null) return Math.max(current, Number(snap || 0));
   return current;
@@ -1431,9 +1432,8 @@ function resolveDisplayTotalLikes(mode, bucket, text, totalLikes){
 
 function floorKeyForItem(mode, bucket, text){
   const m = (mode === "fun" ? "fun" : "trivia");
-  const b = Number.isFinite(Number(bucket)) ? window.bucket10(Number(bucket)) : 0;
-  const t = normalizeMetaphorText(text || "");
-  return `m:${m}|b:${b}|t:${t}`;
+  const t = normalizeMetaphorText(String(text||"").replace(/\s+/g," ").trim().slice(0,300));
+  return `m:${m}|t:${t}`;
 }
 
 function rememberTotalLikesFloor({ mode, bucket, text, totalLikes }){
@@ -1447,7 +1447,42 @@ function rememberTotalLikesFloor({ mode, bucket, text, totalLikes }){
 function applyTotalLikesFloor({ mode, bucket, text, totalLikes }){
   const key = floorKeyForItem(mode, bucket, text);
   const floor = Number(totalLikesFloor.get(key) || 0);
-  return Math.max(Number(totalLikes || 0), floor);
+  const confirmed=readConfirmedLike(key);
+  if(confirmed && Date.now()-confirmed.at<30000)return Number(confirmed.total||0);
+  return Math.max(Number(totalLikes || 0), floor, confirmed?.total || 0);
+}
+function readConfirmedLike(key){
+  const value = confirmedLikes.get(key);
+  if (!value || value.at <= Date.now() - confirmedLikeTtl) return null;
+  return value;
+}
+function resolveTodayLikes(mode, bucket, text, today){
+  const value = readConfirmedLike(floorKeyForItem(mode, bucket, text));
+  if(value && Date.now()-value.at<30000)return value.day===todayJSTString()?Number(value.today||0):0;
+  return Math.max(Number(today || 0), value?.day === todayJSTString() ? Number(value.today || 0) : 0);
+}
+function saveConfirmedLike(target, today, total){
+  const key = floorKeyForItem(target.mode, target.bucket, target.text);
+  const value = { today, total, day: todayJSTString(), at: Date.now() };
+  totalLikesFloor.set(key, total);
+  confirmedLikes.delete(key);
+  confirmedLikes.set(key, value);
+  while (confirmedLikes.size > 200) confirmedLikes.delete(confirmedLikes.keys().next().value);
+  try { localStorage.setItem(confirmedLikeStorageKey, JSON.stringify([...confirmedLikes])); } catch {}
+}
+function phraseIdentity(p){
+  return p?.text ? floorKeyForItem(p.mode || getSelectedMode(), Number(p.bucket ?? 0), p.text) : null;
+}
+function repaintMatchingLikes(key, confirmed = null){
+  for (const [slot, phrase] of Object.entries(state.currentPhrases)) {
+    if (phraseIdentity(phrase) !== key) continue;
+    if (confirmed) {
+      phrase.likesToday = confirmed.today;
+      phrase.totalLikes = confirmed.total;
+      phrase.hof = confirmed.hof;
+    }
+    updateLikeUI(slot);
+  }
 }
 function rememberHallSnapshotFloors(items){
   for (const it of (Array.isArray(items) ? items : [])) {
@@ -1478,14 +1513,8 @@ function patchPublicCacheItem(mode, bucket, text, patch = {}){
     if (normalizeMetaphorText(it?.text || "") !== canon) return it;
 
     changed = true;
-    const mergedTotal = Math.max(
-      Number(it?.totalLikes || 0),
-      Number(patch?.totalLikes || 0)
-    );
-    const mergedLikesToday = Math.max(
-      Number(it?.likesToday || it?.likes || 0),
-      Number(patch?.likesToday || patch?.likes || 0)
-    );
+    const mergedTotal = patch.totalLikes ?? Number(it?.totalLikes || 0);
+    const mergedLikesToday = patch.likesToday ?? patch.likes ?? Number(it?.likesToday || it?.likes || 0);
 
     rememberTotalLikesFloor({
       mode,
@@ -1504,7 +1533,7 @@ function patchPublicCacheItem(mode, bucket, text, patch = {}){
       }),
       likes: mergedLikesToday,
       likesToday: mergedLikesToday,
-      hof: !!patch?.hof || !!it?.hof || (mergedTotal >= Number(state.hofThreshold || 20))
+      hof: patch.hof ?? (!!it?.hof || mergedTotal >= Number(state.hofThreshold || 20))
     };
   });
 
@@ -1615,7 +1644,8 @@ function getPublicItems(mode, bucket){
     source: "public",
     id: it.id,
     penName: it.penName || null,
-    totalLikes: Number(it.totalLikes || 0),
+    totalLikes: applyTotalLikesFloor({ mode, bucket, text: it.text, totalLikes: it.totalLikes }),
+    likes: resolveTodayLikes(mode, bucket, it.text, it.likesToday ?? it.likes),
     hof: !!it.hof
   }));
 }
@@ -1646,6 +1676,7 @@ function findPublicLikeSeed(mode, bucket, text){
       text,
       totalLikes
     }),
+    likes: resolveTodayLikes(mode, bucket, text, hit.likesToday ?? hit.likes),
     hof: !!hit.hof || (totalLikes >= Number(state.hofThreshold || 20))
   };
 }
@@ -1893,6 +1924,7 @@ function buildCandidatePool(mode, bucket) {
     id: makeGlobalId({ mode: m, bucket: b, text, source: "base" }),
     penName: seed?.penName || null,
     totalLikes: Number(seed?.totalLikes || 0),
+    likes: Number(seed?.likes || 0),
     hof: !!seed?.hof,
     mode: m,
     bucket: b
@@ -1907,6 +1939,7 @@ function buildCandidatePool(mode, bucket) {
     id: makeGlobalId({ mode: m, bucket: b, text: x.text, source: "json" }),
     penName: seed?.penName || null,
     totalLikes: Number(seed?.totalLikes || 0),
+    likes: Number(seed?.likes || 0),
     hof: !!seed?.hof,
     mode: m,
     bucket: b
@@ -2061,8 +2094,10 @@ function updateLikeUI(slot) {
     return;
   }
 
-  const likesToday = Number(phraseObj.likesToday || 0);
-  const totalLikes = Number(phraseObj.totalLikes || 0);
+  const targetKey = phraseIdentity(phraseObj);
+  const pending = pendingLikes.get(targetKey);
+  const likesToday = resolveTodayLikes(phraseObj.mode, phraseObj.bucket, phraseObj.text, phraseObj.likesToday) + (pending ? 1 : 0);
+  const totalLikes = applyTotalLikesFloor(phraseObj) + (pending ? 1 : 0);
   const hof = !!phraseObj.hof || (totalLikes >= Number(state.hofThreshold || 20));
 
   if (countEl) countEl.textContent = String(likesToday);
@@ -2081,134 +2116,90 @@ function updateLikeUI(slot) {
     }
   }
 
-  btnEl.disabled = false;
+  btnEl.disabled = !!pending;
   btnEl.onclick = async () => {
-    const livePhrase = state.currentPhrases[slot] || phraseObj;
-    const prevToday = Number(livePhrase?.likesToday || 0);
-    const prevTotal = Number(livePhrase?.totalLikes || 0);
-    const optimisticToday = prevToday + 1;
-    const optimisticTotal = prevTotal + 1;
-
-    if (livePhrase) {
-      livePhrase.likesToday = optimisticToday;
-      livePhrase.totalLikes = rememberTotalLikesFloor({
-        mode: livePhrase.mode || getSelectedMode(),
-        bucket: Number(livePhrase.bucket ?? 0),
-        text: livePhrase.text,
-        totalLikes: optimisticTotal
-      });
-      livePhrase.hof = !!livePhrase.hof || (livePhrase.totalLikes >= Number(state.hofThreshold || 20));
-    }
-
-    patchPublicCacheItem(
-      livePhrase?.mode || getSelectedMode(),
-      Number(livePhrase?.bucket ?? 0),
-      livePhrase?.text,
-      {
-        likesToday: optimisticToday,
-        likes: optimisticToday,
-        totalLikes: optimisticTotal,
-        hof: !!livePhrase?.hof
-      }
-    );
-
-    updateLikeUI(slot);
+    const current = state.currentPhrases[slot];
+    if (phraseIdentity(current) !== targetKey || pendingLikes.has(targetKey)) return;
+    const target = { ...current, mode: current.mode || getSelectedMode(), bucket: Number(current.bucket ?? 0) };
+    const optimistic = {};
+    pendingLikes.set(targetKey, optimistic);
+    repaintMatchingLikes(targetKey);
     likeFxPop(btnEl);
     likeFxPlusOne(btnEl);
-
-    btnEl.disabled = true;
-    let likeLimitReached = false;
-    try{
+    let result = null;
+    let limit = false;
+    try {
       const out = await likeAny({
-        id: phraseObj.id || phraseObj.dedupeKey || makeMetaphorDedupeKey({ mode: phraseObj.mode || getSelectedMode(), bucket: Number(phraseObj.bucket ?? 0), text: phraseObj.text || "" }),
-        mode: phraseObj.mode || getSelectedMode(),
-        bucket: Number(phraseObj.bucket ?? 0),
-        text: phraseObj.text,
-        penName: normalizePenName(phraseObj.penName),
-        source: phraseObj.source || null,
-        clientId: getClientId(),
+        id: target.id || target.dedupeKey || makeMetaphorDedupeKey(target),
+        mode: target.mode, bucket: target.bucket, text: target.text,
+        penName: normalizePenName(target.penName), source: target.source || null,
+        clientId: getClientId()
       });
-      const nowPhrase = state.currentPhrases[slot] || livePhrase;
-      const nextToday = Number(out.likesToday ?? out.displayedLikeCount ?? optimisticToday);
-      const nextTotal = Number(out.canonicalTotal ?? out.total ?? out.totalLikes ?? out.totalLikeCount ?? optimisticTotal);
-
-      const safeToday = nextToday;
-      const safeTotal = rememberTotalLikesFloor({
-        mode: nowPhrase?.mode || getSelectedMode(),
-        bucket: Number(nowPhrase?.bucket ?? 0),
-        text: nowPhrase?.text,
-        totalLikes: nextTotal
-      });
-
-      if (nowPhrase) {
-        nowPhrase.likesToday = safeToday;
-        nowPhrase.totalLikes = safeTotal;
-        nowPhrase.hof = !!out.hof || (safeTotal >= Number(state.hofThreshold || 20));
+      const today = Number(out.likesToday ?? out.displayedLikeCount ?? out.todayLikeCount ?? out.today);
+      const total = Number(out.canonicalTotal ?? out.total ?? out.totalLikes ?? out.totalLikeCount);
+      if (!Number.isFinite(today) || today < 0 || !Number.isFinite(total) || total < 0) {
+        throw new Error("invalid like counter response");
       }
-
-      patchPublicCacheItem(
-        nowPhrase?.mode || getSelectedMode(),
-        Number(nowPhrase?.bucket ?? 0),
-        nowPhrase?.text,
-        {
-          likesToday: safeToday,
-          likes: safeToday,
-          totalLikes: safeTotal,
-          hof: !!nowPhrase?.hof
-        }
-      );
-
-__hofSnapshotMemory = null;
-__hofSnapshotHtml = null;
-
-updateLikeUI(slot);
-    }catch(e){
-      console.error("[like] failed", {
-        reason: e?.message || e,
-        endpoint: `${API_BASE}/api/like`,
-        id: phraseObj?.id,
-        mode: phraseObj?.mode || getSelectedMode(),
-        bucket: Number(phraseObj?.bucket ?? 0),
+      // Only server-confirmed totals are persisted; duplicate/no-op responses use the server values unchanged.
+      saveConfirmedLike(target, today, total);
+      result = { today, total, hof: !!out.hof || total >= Number(state.hofThreshold || 20) };
+      patchPublicCacheItem(target.mode, target.bucket, target.text, {
+        likesToday: today, likes: today, totalLikes: total, hof: result.hof
       });
-      const rollbackPhrase = state.currentPhrases[slot] || livePhrase;
-      if (rollbackPhrase) {
-        rollbackPhrase.likesToday = prevToday;
-        rollbackPhrase.totalLikes = rememberTotalLikesFloor({
-          mode: rollbackPhrase.mode || getSelectedMode(),
-          bucket: Number(rollbackPhrase.bucket ?? 0),
-          text: rollbackPhrase.text,
-          totalLikes: prevTotal
-        });
-        rollbackPhrase.hof = !!rollbackPhrase.hof || (rollbackPhrase.totalLikes >= Number(state.hofThreshold || 20));
-      }
-
-      patchPublicCacheItem(
-        rollbackPhrase?.mode || getSelectedMode(),
-        Number(rollbackPhrase?.bucket ?? 0),
-        rollbackPhrase?.text,
-        {
-          likesToday: prevToday,
-          likes: prevToday,
-          totalLikes: prevTotal,
-          hof: !!rollbackPhrase?.hof
-        }
-      );
-
-      updateLikeUI(slot);
-      const errStatus = Number(e?.status || 0) || 0;
-      const errMessage = String(e?.message || "");
-      likeLimitReached = (errStatus === 429) && /like limit/i.test(errMessage);
-      if (likeLimitReached) {
-        btnEl.disabled = true;
-        showInlineLikeLimitMessage(btnEl, "本日のいいね上限(10回)に達しました。");
+      __hofSnapshotMemory = null;
+      __hofSnapshotHtml = null;
+      if(typeof apiGuardCache!=="undefined")apiGuardCache.clear();
+    } catch (e) {
+      console.error("[like] failed", e);
+      limit = Number(e?.status) === 429 && /like limit/i.test(String(e?.message || ""));
+      if (limit) {
         setStatus("本日のいいね上限(10回)に達しました。", "ng");
       } else {
         setStatus("いいねの反映に失敗しました", "ng");
       }
-    }finally{
-      if (!likeLimitReached) btnEl.disabled = false;
+    } finally {
+      // A late response belongs to the captured item, never whichever item currently occupies this slot.
+      if (pendingLikes.get(targetKey) === optimistic) pendingLikes.delete(targetKey);
+      repaintMatchingLikes(targetKey, result);
+      if (limit && phraseIdentity(state.currentPhrases[slot]) === targetKey) {
+        btnEl.disabled = true;
+        showInlineLikeLimitMessage(btnEl, "本日のいいね上限(10回)に達しました。");
+      }
     }
   };
+}
+
+
+let visibleCountsTimer=null, visibleCountsKey="", visibleCountsAt=0, visibleCountsSeq=0;
+function scheduleVisibleCounts(){
+  clearTimeout(visibleCountsTimer);
+  visibleCountsTimer=setTimeout(refreshVisibleCounts,150);
+}
+async function refreshVisibleCounts(){
+  const targets=Object.values(state.currentPhrases).filter(p=>p?.text&&!isNgText(p.text));
+  const unique=new Map(targets.map(p=>[phraseIdentity(p),{...p}]));
+  const signature=[...unique.keys()].sort().join("\n");
+  if(!signature || (signature===visibleCountsKey && Date.now()-visibleCountsAt<15000))return;
+  const serial=++visibleCountsSeq, start=Date.now();
+  const payload=[...unique.values()].map(({id,mode,bucket,text})=>({id,mode,bucket,text}));
+  try{
+    const res=await fetch(`${API_BASE}/api/likes/counts`,{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({items:payload})});
+    if(!res.ok)return;
+    const data=await res.json();
+    if(!data?.ok||!Array.isArray(data.items)||serial!==visibleCountsSeq)return;
+    for(const row of data.items){
+      const key=floorKeyForItem(row.mode,row.bucket,row.text),target=unique.get(key);
+      if(!target||pendingLikes.has(key)||Number(readConfirmedLike(key)?.at||0)>=start)continue;
+      const today=Number(row.likesToday),total=Number(row.totalLikes);
+      if(!Number.isFinite(today)||today<0||!Number.isFinite(total)||total<0)continue;
+      const correctedToday=data.day===todayJSTString()?today:0;
+      saveConfirmedLike(target,correctedToday,total);
+      const hof=!!row.hof||total>=Number(state.hofThreshold||20);
+      patchPublicCacheItem(target.mode,target.bucket,target.text,{likesToday:correctedToday,totalLikes:total,hof});
+      repaintMatchingLikes(key,{today:correctedToday,total,hof});
+    }
+    visibleCountsKey=signature; visibleCountsAt=Date.now();
+  }catch{}
 }
 
 function updateDeleteUI(slotKey) {
@@ -2355,23 +2346,13 @@ function render() {
         ` <span class="muted" style="font-size:12px;">[src:${escapeHtml(picked.source || "base")} b:${rounded}]</span>`;
     }
 
-    const prevId = state.currentPhrases[slotKey]?.id || null;
+    const previous = state.currentPhrases[slotKey];
     const nextId = picked.id || null;
-
-    const nextLikesToday = (prevId && nextId && prevId === nextId)
-      ? Number(state.currentPhrases[slotKey]?.likesToday || 0)
-      : 0;
-
-    const nextTotalLikesRaw = (prevId && nextId && prevId === nextId)
-  ? Number(state.currentPhrases[slotKey]?.totalLikes || totalLikesPicked || 0)
-  : Number(totalLikesPicked || 0);
-
-const nextTotalLikes = resolveDisplayTotalLikes(
-  mode,
-  rounded,
-  picked.text,
-  nextTotalLikesRaw
-);
+    const samePhrase = phraseIdentity(previous) === floorKeyForItem(mode, rounded, picked.text);
+    const nextLikesToday = resolveTodayLikes(mode, rounded, picked.text,
+      Math.max(Number(picked.likes || 0), samePhrase ? Number(previous?.likesToday || 0) : 0));
+    const nextTotalLikes = resolveDisplayTotalLikes(mode, rounded, picked.text,
+      Math.max(totalLikesPicked, samePhrase ? Number(previous?.totalLikes || 0) : 0));
 
     state.currentPhrases[slotKey] = {
       text: picked.text,
@@ -2410,6 +2391,7 @@ const nextTotalLikes = resolveDisplayTotalLikes(
   const b = setSlot("d", state.pops.d, "昼");
   const c = setSlot("e", state.pops.e, "夜");
 
+  scheduleVisibleCounts();
   const candidates = [a, b, c].filter(Boolean);
   const finalShown = candidates.filter(x => !!x?.text).length;
   try{
@@ -2503,7 +2485,14 @@ async function fetchPopsBySlotsNetwork(lat, lon, timeoutMs = 4500) {
   url.searchParams.set("timezone", "auto");
   url.searchParams.set("forecast_days", "2");
 
-  const res = await fetchWithTimeout(url.toString(), timeoutMs);
+  // Prefer the Worker cache shared across clients. Keep compatibility with a
+  // Worker version without this endpoint, but do not retry upstream rate limits.
+  const proxy = new URL(`${API_BASE}/api/forecast`);
+  proxy.searchParams.set("lat", String(lat));
+  proxy.searchParams.set("lon", String(lon));
+  let res;
+  try { res = await fetchWithTimeout(proxy.toString(), timeoutMs); } catch (_) { res = null; }
+  if (!res || res.status === 404) res = await fetchWithTimeout(url.toString(), timeoutMs);
   if (!res.ok) throw new Error("天気取得に失敗しました");
   const data = await res.json();
 
@@ -2511,7 +2500,14 @@ async function fetchPopsBySlotsNetwork(lat, lon, timeoutMs = 4500) {
   const pops  = data.hourly?.precipitation_probability || [];
   const tz    = data.timezone || null;
 
-  const today = (times[0] || "").slice(0, 10);
+  let today = (times[0] || "").slice(0, 10);
+  try {
+    if (tz) {
+      const fields = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+      const vals = Object.fromEntries(fields.map(x => [x.type, x.value]));
+      today = `${vals.year}-${vals.month}-${vals.day}`;
+    }
+  } catch (_) {}
   const bucket = { m: [], d: [], e: [] };
 
   for (let i = 0; i < Math.min(times.length, pops.length); i++) {
@@ -2528,10 +2524,13 @@ async function fetchPopsBySlotsNetwork(lat, lon, timeoutMs = 4500) {
 
   const maxOrNull = (arr) => arr.length ? Math.round(Math.max(...arr)) : null;
 
-  return {
-    pops: { m: maxOrNull(bucket.m), d: maxOrNull(bucket.d), e: maxOrNull(bucket.e) },
-    tz
-  };
+  const out = { pops: { m: maxOrNull(bucket.m), d: maxOrNull(bucket.d), e: maxOrNull(bucket.e) }, tz, date: today };
+  if (Object.values(out.pops).some(v => v != null)) {
+    const cache = loadWxCache();
+    cache[wxKey(lat, lon)] = { ts: Date.now(), ...out };
+    saveWxCache(cache);
+  }
+  return out;
 }
 
 // ✅（表）SWR（キャッシュ即表示→裏で更新）
@@ -2873,8 +2872,6 @@ function fireIfApprovedOnNextSearch(){
         const wxCacheBeforeClear = loadWxCache()[wxKey(lat, lon)] || null;
 
 try {
-  clearWxCacheByLatLon(lat, lon);
-
   const out = await fetchPopsBySlotsNetwork(lat, lon, 4500);
 
   if (mySeq !== __searchSeq) return;
@@ -2941,7 +2938,14 @@ try {
    const canUseFallbackCache =
      !!wxCacheBeforeClear?.pops &&
      Number.isFinite(cacheAgeMs) &&
-     cacheAgeMs <= WX_FALLBACK_MAX_STALE_MS;
+     cacheAgeMs <= WX_FALLBACK_MAX_STALE_MS &&
+     (() => {
+       if (!wxCacheBeforeClear?.date || !wxCacheBeforeClear?.tz) return false;
+       try {
+         const vals=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:wxCacheBeforeClear.tz,year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(x=>[x.type,x.value]));
+         return wxCacheBeforeClear.date === `${vals.year}-${vals.month}-${vals.day}`;
+       } catch (_) { return false; }
+     })();
 
    if (canUseFallbackCache) {
     const mode = getSelectedMode();
@@ -3535,3 +3539,4 @@ if (document.readyState === "loading") {
 })();
 
 // # END
+
