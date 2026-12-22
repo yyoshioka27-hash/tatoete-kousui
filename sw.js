@@ -1,6 +1,6 @@
 // sw.js
 // ★ 更新するたびに数字を上げる（最小更新: 古い静的アセット回避）
-const CACHE_NAME = "tatoete-v11";
+const CACHE_NAME = "tatoete-v12";
 
 const ASSETS = [
   "./",
@@ -8,8 +8,7 @@ const ASSETS = [
   "./manifest.webmanifest",
   "./metaphors.js",
   "./script.js",
-  "./shared-metaphors.js",
-  "./detect.js"
+  "./shared-metaphors.js"
 ];
 
 // ------------------------------
@@ -103,3 +102,4 @@ self.addEventListener("fetch", (event) => {
 });
 
 // # END
+

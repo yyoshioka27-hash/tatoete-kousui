@@ -29,6 +29,13 @@ export default {
     const kv = getTrackedKv(env, kvStats);
 
     try {
+      if (String(env.COUNTERS_D1_ENABLED || "") === "true") {
+        if (!env.COUNTERS_D1) return json({ ok: false, error: "counters_d1_not_bound" }, 503, kvStats, request);
+        if (path === "/api/like" || path === "/api/likes" || path === "/api/usage/ping" || path === "/api/usage/weather_search_success" || path === "/api/public" || path === "/api/public_latest" || path.startsWith("/api/ranking/") || path === "/api/hof" || path.includes("hof_daily") || path === "/api/admin/usage" || path === "/api/admin/stats") {
+          const ready = await env.COUNTERS_D1.prepare("SELECT value FROM counter_meta WHERE key=\'migration_ready\'").first();
+          if (ready?.value !== "1") return json({ ok: false, error: "counters_migration_not_ready" }, 503, kvStats, request);
+        }
+      }
       if (request.method === "OPTIONS") {
         return new Response(null, {
           status: 204,
@@ -36,73 +43,80 @@ export default {
         });
       }
       if (path === "/api/public") {
-        return handlePublic(request, env, kv, { latestOnly: false, kvStats });
+        return await handlePublic(request, env, kv, { latestOnly: false, kvStats });
       }
 
       if (path === "/api/public_latest") {
-        return handlePublic(request, env, kv, { latestOnly: true, kvStats });
+        return await handlePublic(request, env, kv, { latestOnly: true, kvStats });
       }
 
       if (path === "/api/health") {
-        return handleHealth(request, env, kvStats);
+        return await handleHealth(request, env, kvStats);
       }
 
       if (path === "/api/ranking/today" || path === "/api/ranking/today_all") {
-        return handleRankingToday(request, env, kv, { kvStats });
+        return await handleRankingToday(request, env, kv, { kvStats });
       }
 
       if (path === "/api/ranking/total") {
-        return handleRankingTotal(request, env, kv, { kvStats });
+        return await handleRankingTotal(request, env, kv, { kvStats });
       }
 
       if (path === "/api/hof_daily") {
-        return handleHofDaily(request, env, kv, { kvStats, requireAdmin: false });
+        return await handleHofDaily(request, env, kv, { kvStats, requireAdmin: false });
       }
 
       if (path === "/api/hof") {
-        return handleHof(request, env, kv, { kvStats });
+        return await handleHof(request, env, kv, { kvStats });
       }
 
       if (path === "/api/admin/hof_daily") {
-        return handleHofDaily(request, env, kv, { kvStats, requireAdmin: true });
+        return await handleHofDaily(request, env, kv, { kvStats, requireAdmin: true });
       }
 
       if (path === "/api/admin/hof_daily_build" && request.method === "POST") {
-        return handleHofDailyBuild(request, env, kv, { kvStats });
+        return await handleHofDailyBuild(request, env, kv, { kvStats });
       }
 
       if (path === "/api/usage/ping" && request.method === "POST") {
-        return handleUsagePing(request, env, kv, { kvStats });
+        return await (counterDb(env) ? handleD1UsagePing(request, env, kvStats) : handleUsagePing(request, env, kv, { kvStats }));
       }
 
       if (path === "/api/usage/weather_search_success" && (request.method === "GET" || request.method === "POST")) {
-        return handleWeatherSearchSuccess(request, env, kv, { kvStats });
+        return await (counterDb(env) ? handleD1WeatherSearch(request, env, kvStats) : handleWeatherSearchSuccess(request, env, kv, { kvStats }));
       }
       if (path === "/api/geocode" && request.method === "GET") {
-        return handleGeocodeProxy(request, { kvStats });
+        return await handleGeocodeProxy(request, { kvStats });
+      }
+      if (path === "/api/forecast" && request.method === "GET") {
+        return await handleForecastProxy(request, { kvStats });
       }
 
       if ((path === "/api/admin/usage" || path === "/api/admin/stats") && request.method === "GET") {
-        return handleAdminUsage(request, env, kv, { kvStats });
+        return await (counterDb(env) ? handleD1AdminUsage(request, env, kvStats) : handleAdminUsage(request, env, kv, { kvStats }));
       }
 
       if (path === "/api/admin/reindex" || path === "/api/admin/reindex_public") {
-        return handleReindex(kv, { kvStats });
+        if (!String(env.ADMIN_KEY || "").trim() || !ensureAdmin(request,env)) return json({ok:false,error:"forbidden"},403,kvStats,request);
+        return await handleReindex(kv, { kvStats });
       }
 
       if (path === "/api/admin/debug_item") {
-        return handleDebugItem(request, kv, { kvStats });
+        return await handleDebugItem(request, kv, { kvStats, allowScan: !!String(env.ADMIN_KEY || "").trim() && ensureAdmin(request,env) });
       }
 
       if (path === "/api/admin/kv_debug") {
-        return handleKvDebug(request, env, kvStats);
+        return await handleKvDebug(request, env, kvStats);
       }
 
       if ((path === "/api/like" || path === "/api/likes") && request.method === "POST") {
-        return handleLike(request, env, ctx, kv, { kvStats });
+        return await (counterDb(env) ? handleD1Like(request, env, kvStats) : handleLike(request, env, ctx, kv, { kvStats }));
       }
 
       return json({ ok: false, error: "not_found" }, 404, kvStats, request);
+    } catch (e) {
+      console.error("[api] request failed", path, String(e?.message || e));
+      return json({ ok: false, error: "request_failed" }, 503, kvStats, request);
     } finally {
       finalizeKvStats(kvStats);
     }
@@ -113,6 +127,11 @@ export default {
     const kvStats = createKvStats("cron:hof_daily_build", "CRON");
     const kv = getTrackedKv(env, kvStats);
     try {
+      if (String(env.COUNTERS_D1_ENABLED || "") === "true") {
+        if (!env.COUNTERS_D1) throw new Error("counters_d1_not_bound");
+        const ready = await env.COUNTERS_D1.prepare("SELECT value FROM counter_meta WHERE key='migration_ready'").first();
+        if (ready?.value !== "1") throw new Error("counters_migration_not_ready");
+      }
       if (!kv) {
         console.log(`[cron] hof_daily_build skipped day=${day} reason=kv_not_bound`);
         return;
@@ -135,7 +154,7 @@ export default {
 };
 
 function getKv(env) {
-  return env.PUBLIC_KV || env.KV || env.DB || null;
+  return env.PUBLIC_KV || env.KV || (typeof env.DB?.get === "function" ? env.DB : null) || null;
 }
 
 function createKvStats(pathname, method = "GET") {
@@ -199,6 +218,7 @@ function normalizeMode(value) {
 }
 
 function normalizeBucket(value) {
+  if (value === null || value === undefined || String(value).trim() === "") return null;
   const n = Number(value);
   if (!Number.isFinite(n)) return null;
   return Math.max(0, Math.min(100, Math.round(n / 10) * 10));
@@ -327,7 +347,7 @@ function relaxedFilter(items, mode, bucket) {
 
 async function loadPublicItems(kv, { mode = "", bucket = null, latestOnly = false, allowScan = false } = {}) {
   const now = Date.now();
-  if (Array.isArray(snapshotCache.items) && now - snapshotCache.at < SNAPSHOT_TTL_MS) {
+  if (!latestOnly && !allowScan && !normalizeMode(mode) && normalizeBucket(bucket) === null && Array.isArray(snapshotCache.items) && now - snapshotCache.at < SNAPSHOT_TTL_MS) {
     return {
       items: snapshotCache.items,
       cacheHit: true,
@@ -416,10 +436,11 @@ async function handlePublic(request, env, kv, { latestOnly, kvStats }) {
   const debugId = String(url.searchParams.get("debug_id") || "").trim();
   const debugText = canonicalText(url.searchParams.get("debug_text") || "");
 
-  const includeScan = url.searchParams.get("include_scan") === "1";
+  const includeScan = url.searchParams.get("include_scan") === "1" && !!String(env.ADMIN_KEY || "").trim() && ensureAdmin(request,env);
   const loaded = await loadPublicItems(kv, { mode, bucket, latestOnly, allowScan: includeScan });
-  const beforeFilter = loaded.items.length;
-  const filtered = relaxedFilter(loaded.items, mode, bucket);
+  const fullItems = counterDb(env) ? await overlayD1Counts(env, loaded.items, getJstDay(), mode, bucket, !latestOnly) : loaded.items;
+  const beforeFilter = fullItems.length;
+  const filtered = relaxedFilter(fullItems, mode, bucket);
   const sorted = filtered.sort(latestOnly ? compareByCreatedAtDesc : comparePublic);
   const result = sorted.slice(0, limit);
 
@@ -469,7 +490,7 @@ async function handlePublic(request, env, kv, { latestOnly, kvStats }) {
   }, 200, kvStats);
 }
 
-async function handleDebugItem(request, kv, { kvStats }) {
+async function handleDebugItem(request, kv, { kvStats, allowScan = false }) {
   if (!kv) return json({ error: "kv_not_bound" }, 500, kvStats);
 
   const url = new URL(request.url);
@@ -504,7 +525,7 @@ async function handleDebugItem(request, kv, { kvStats }) {
   const resolvedMode = mode || normalizeMode(sourceItem?.mode);
   const resolvedBucket = bucket !== null ? bucket : normalizeBucket(sourceItem?.bucket);
 
-  const loaded = await loadPublicItems(kv, { mode: resolvedMode, bucket: resolvedBucket, allowScan: true });
+  const loaded = await loadPublicItems(kv, { mode: resolvedMode, bucket: resolvedBucket, allowScan });
   const filtered = relaxedFilter(loaded.items, resolvedMode, resolvedBucket);
 
   const targetInFiltered = filtered.find((it) => (id ? byId(it) : byText(it)));
@@ -688,21 +709,25 @@ function mergeRankingById(items) {
   return Array.from(map.values());
 }
 
-async function getAllPublicItemsForRanking(kv, { includeScan = false } = {}) {
+async function getAllPublicItemsForRanking(kv, { includeScan = false, env = null, day = getJstDay(), mode = "" } = {}) {
   const loaded = await loadPublicItems(kv, {
     latestOnly: false,
     allowScan: includeScan,
   });
+  if (counterDb(env)) {
+    const rows = await overlayD1Counts(env, loaded.items, day, mode, null, true);
+    return mergeRankingByCanonical(rows);
+  }
   return mergeRankingById(loaded.items);
 }
 
-async function getRankingSnapshot(kv, { mode, day }) {
+async function getRankingSnapshot(kv, { mode, day, env = null }) {
   const now = Date.now();
-  if (rankingCache.day === day && now - rankingCache.at < RANK_CACHE_TTL_MS && rankingCache.byMode.has(mode)) {
+  if (!counterDb(env) && rankingCache.day === day && now - rankingCache.at < RANK_CACHE_TTL_MS && rankingCache.byMode.has(mode)) {
     return rankingCache.byMode.get(mode);
   }
 
-  const all = await getAllPublicItemsForRanking(kv, { includeScan: false });
+  const all = await getAllPublicItemsForRanking(kv, { includeScan: false, env, day, mode });
   const filtered = all.filter((it) => (normalizeMode(it.mode) || "trivia") === mode);
   const today = filtered
     .filter((it) => Number(it.likes || 0) > 0)
@@ -739,10 +764,10 @@ async function handleRankingToday(request, env, kv, { kvStats }) {
   const limit = parseLimit(url, 20);
   const day = parseDayOrToday(url.searchParams.get("day"));
   const path = url.pathname;
-  await incrementUsageMetric(kv, getJstDay(), "ranking_fetches");
+  await recordRankingMetric(env, kv, getJstDay());
 
   if (path === "/api/ranking/today_all") {
-    const all = await getAllPublicItemsForRanking(kv, { includeScan: false });
+    const all = await getAllPublicItemsForRanking(kv, { includeScan: false, env, day, mode });
     const items = all
       .filter((it) => (normalizeMode(it.mode) || "trivia") === mode)
       .filter((it) => Number(it.likes || 0) > 0)
@@ -752,7 +777,7 @@ async function handleRankingToday(request, env, kv, { kvStats }) {
   }
 
   const bucket = normalizeBucket(url.searchParams.get("bucket"));
-  const snapshot = await getRankingSnapshot(kv, { mode, day });
+  const snapshot = await getRankingSnapshot(kv, { mode, day, env });
   let items = snapshot.today;
   if (bucket !== null) {
     items = items.filter((it) => normalizeBucket(it.bucket) === bucket);
@@ -776,8 +801,8 @@ async function handleRankingTotal(request, env, kv, { kvStats }) {
   const bucket = normalizeBucket(url.searchParams.get("bucket"));
   const limit = parseLimit(url, 20);
   const day = getJstDay();
-  await incrementUsageMetric(kv, day, "ranking_fetches");
-  const snapshot = await getRankingSnapshot(kv, { mode, day });
+  await recordRankingMetric(env, kv, day);
+  const snapshot = await getRankingSnapshot(kv, { mode, day, env });
   let items = snapshot.total;
   if (bucket !== null) {
     items = items.filter((it) => normalizeBucket(it.bucket) === bucket);
@@ -795,7 +820,7 @@ async function handleHof(request, env, kv, { kvStats }) {
   const mode = getModeParam(url);
   const limit = parseLimit(url, 50);
   const threshold = getHofThreshold(env);
-  const all = await getAllPublicItemsForRanking(kv, { includeScan: false });
+  const all = await getAllPublicItemsForRanking(kv, { includeScan: false, env, mode });
   const items = all
     .filter((it) => (normalizeMode(it.mode) || "trivia") === mode)
     .filter((it) => Number(it.totalLikes || 0) >= threshold)
@@ -817,7 +842,7 @@ function hofKeyByDay(day) {
 
 async function buildHofDailySnapshot(kv, env, day) {
   const threshold = getHofThreshold(env);
-  const all = await getAllPublicItemsForRanking(kv, { includeScan: false });
+  const all = await getAllPublicItemsForRanking(kv, { includeScan: false, env, day });
   const hofItems = all
     .filter((it) => Number(it.totalLikes || 0) >= threshold)
     .sort((a, b) => Number(b.totalLikes || 0) - Number(a.totalLikes || 0) || Number(b.createdAt || 0) - Number(a.createdAt || 0));
@@ -831,12 +856,28 @@ async function buildHofDailySnapshot(kv, env, day) {
     count: hofItems.length,
     items: hofItems,
   };
+  const db=counterDb(env);
+  if(db) {
+    const out=await db.batch([
+      d1Stmt(db,"INSERT INTO hof_snapshots(day,payload) VALUES(?,?) ON CONFLICT(day) DO NOTHING",day,JSON.stringify(payload)),
+      d1Stmt(db,"SELECT payload FROM hof_snapshots WHERE day=?",day)
+    ]);
+    return JSON.parse(out[1].results[0].payload);
+  }
   await kv.put(hofKeyByDay(day), JSON.stringify(payload));
   return payload;
 }
 
+async function readHofSnapshot(kv, env, day) {
+  const db=counterDb(env);
+  if(db) {
+    const saved=await d1Stmt(db,"SELECT payload FROM hof_snapshots WHERE day=?",day).first();
+    if(saved?.payload)return JSON.parse(saved.payload);
+  }
+  return kv.get(hofKeyByDay(day),"json");
+}
 async function ensureHofDailySnapshot(kv, env, day, { force = false, source = "api" } = {}) {
-  const existing = await kv.get(hofKeyByDay(day), "json");
+  const existing = await readHofSnapshot(kv,env,day);
   if (!force && existing && typeof existing === "object") {
     return { built: false, payload: { ...existing, ok: true }, snapshotExists: true, source };
   }
@@ -851,7 +892,7 @@ async function handleHofDaily(request, env, kv, { kvStats, requireAdmin }) {
   }
   const url = new URL(request.url);
   const day = parseDayOrToday(url.searchParams.get("day"));
-  const existing = await kv.get(hofKeyByDay(day), "json");
+  const existing = await readHofSnapshot(kv,env,day);
   if (existing && typeof existing === "object") {
     return json({ ...existing, ok: true }, 200, kvStats);
   }
@@ -1027,7 +1068,7 @@ function corsHeaders(request) {
   return {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET,POST,OPTIONS",
-    "access-control-allow-headers": "content-type,x-client-id",
+    "access-control-allow-headers": "content-type,x-client-id,x-admin-key",
     "access-control-max-age": "86400",
     vary: "Origin",
   };
@@ -1252,4 +1293,155 @@ async function runLikeHeavyTasks(env, target, nowTs) {
   if (tasks.length) {
     await Promise.all(tasks);
   }
+}
+
+
+// 1,000-user candidate: D1 is the authoritative store of mutable counters.
+// KV continues to serve the catalog/index and historical HOF snapshots.
+function counterDb(env) {
+  return String(env?.COUNTERS_D1_ENABLED || "") === "true" ? env.COUNTERS_D1 : null;
+}
+function d1Stmt(db, sql, ...params) {
+  const stmt = db.prepare(sql);
+  return params.length ? stmt.bind(...params) : stmt;
+}
+function nCount(value) {
+  return Math.max(0, Math.trunc(Number(value) || 0));
+}
+async function overlayD1Counts(env, catalog, day, mode, bucket, includeStatic) {
+  const db = counterDb(env);
+  const m = normalizeMode(mode), b = normalizeBucket(bucket);
+  const filters = [], args = [day];
+  if (m) { filters.push("t.mode=?"); args.push(m); }
+  if (b !== null) { filters.push("t.bucket=?"); args.push(b); }
+  const q = "SELECT t.*, COALESCE(d.total,0) AS today FROM like_totals t LEFT JOIN like_daily d ON d.canonical_id=t.canonical_id AND d.day=?" +
+    (filters.length ? " WHERE " + filters.join(" AND ") : "");
+  const result = await d1Stmt(db, q, ...args).all();
+  const counters = new Map((result.results || []).map(row => [row.canonical_id, row]));
+  const used = new Set();
+  function patched(it, row) {
+    if (!row) return it;
+    const total = nCount(row.total), today = nCount(row.today);
+    return { ...it, canonicalId: row.canonical_id, likes: total, totalLikes: total, totalLikeCount: total,
+      likesToday: today, todayLikeCount: today, canonicalTotal: total, hof: total >= getHofThreshold(env) };
+  }
+  const items = relaxedFilter(catalog, m, b).map(it => {
+    const key = makeDedupeKey(it.mode, it.bucket, it.text);
+    const row = counters.get(key);
+    if (row) used.add(key);
+    // Historical daily counts are authoritative only when dated in D1; no accidental carry-over.
+    return row ? patched(it,row) : { ...it, likesToday: 0, todayLikeCount: 0 };
+  });
+  if (includeStatic) for (const row of counters.values()) {
+    // A static metaphor can receive its first vote before a public KV index entry exists.
+    // Never resurrect a previously deleted public submission.
+    if (used.has(row.canonical_id) || !["base","json"].includes(row.source) || (!row.total && !row.today)) continue;
+    items.push(patched({ id:row.item_id, text:row.text, mode:row.mode, bucket:row.bucket,
+      penName:row.pen_name, source:row.source, createdAt:0 }, row));
+  }
+  return items;
+}
+function mergeRankingByCanonical(items) {
+  const map = new Map();
+  for (const raw of items) {
+    const it = normalizeRankingEntry(raw);
+    if (!it || !it.text || isNgText(it.text) || hasMismatchedPercent(it.text,it.bucket) || hasHard100PercentMismatch(it.text,it.bucket)) continue;
+    const k = makeDedupeKey(it.mode,it.bucket,it.text);
+    const cur = map.get(k);
+    if (!cur) { map.set(k, it); continue; }
+    // Same metaphor on several legacy IDs: do not sum duplicate snapshots.
+    const winner = it.createdAt > cur.createdAt ? it : cur;
+    map.set(k,{ ...winner, likes: Math.max(cur.likes,it.likes), totalLikes: Math.max(cur.totalLikes,it.totalLikes),
+      hof: cur.hof || it.hof, penName: winner.penName || cur.penName || it.penName });
+  }
+  return Array.from(map.values());
+}
+async function handleD1Like(request, env, kvStats) {
+  const db = counterDb(env), body = await request.json().catch(() => null);
+  const t = resolveLikeTarget(body);
+  if (!t || t.text.length > 500 || t.itemId.length > 600 || isNgText(t.text) || hasMismatchedPercent(t.text,t.bucket) || hasHard100PercentMismatch(t.text,t.bucket)) {
+    return json({ok:false,error:"invalid_like_payload"},400,kvStats,request);
+  }
+  const day = getJstDay(), client = normalizeClientId(request,body);
+  if (client === "anonymous") return json({ok:false,error:"client_id_required"},400,kvStats,request);
+  const source = ["base","json","public"].includes(body?.source) ? body.source : (t.itemId.startsWith("t_") ? "base" : "public");
+  // Guarded INSERTs and trigger are one D1 transaction. At most 10 unique votes/device/JST day.
+  // Duplicate retry must be a successful no-op, including after reaching the cap.
+  const allowed = "(SELECT COUNT(*) FROM like_events WHERE day=? AND client_id=?) < 10";
+  const notDuplicate = "NOT EXISTS(SELECT 1 FROM like_events WHERE day=? AND client_id=? AND canonical_id=?)";
+  const statements = [
+    d1Stmt(db,"SELECT total FROM like_totals WHERE canonical_id=?",t.canonicalId),
+    d1Stmt(db,"INSERT INTO like_totals(canonical_id,item_id,mode,bucket,text,source,pen_name,total) SELECT ?,?,?,?,?,?,?,0 WHERE "+
+      allowed+" AND "+notDuplicate+" ON CONFLICT(canonical_id) DO NOTHING",
+      t.canonicalId,t.itemId,t.mode,t.bucket,t.text,source,typeof body?.penName==="string"?body.penName.slice(0,80):null,day,client,day,client,t.canonicalId),
+    d1Stmt(db,"INSERT INTO like_events(day,client_id,canonical_id,live) SELECT ?,?,?,1 WHERE "+allowed+" AND "+notDuplicate+
+      " ON CONFLICT(day,client_id,canonical_id) DO NOTHING RETURNING canonical_id",day,client,t.canonicalId,day,client,day,client,t.canonicalId),
+    d1Stmt(db,"SELECT 1 AS found FROM like_events WHERE day=? AND client_id=? AND canonical_id=?",day,client,t.canonicalId),
+    d1Stmt(db,"SELECT t.total,COALESCE(d.total,0) AS today FROM like_totals t LEFT JOIN like_daily d ON d.canonical_id=t.canonical_id AND d.day=? WHERE t.canonical_id=?",day,t.canonicalId)
+  ];
+  const [before,_seed,insert,seen,after] = await db.batch(statements);
+  const added = !!insert.results?.length;
+  if (!added && !seen.results?.length) return json({ok:false,error:"like_limit",detail:"like limit"},429,kvStats,request);
+  const total = nCount(after.results?.[0]?.total), today = nCount(after.results?.[0]?.today);
+  return json({ok:true,liked:added,id:t.itemId,itemId:t.itemId,canonicalId:t.canonicalId,
+    beforeTotal:nCount(before.results?.[0]?.total),afterTotal:total,delta:added?1:0,total,
+    displayedLikeCount:today,totalLikeCount:total,totalLikes:total,today,todayLikeCount:today,
+    likesToday:today,canonicalTotal:total,hof:total>=getHofThreshold(env),hofThreshold:getHofThreshold(env)},200,kvStats,request);
+}
+function d1MetricStatement(db,day,metric,delta=1) {
+  return d1Stmt(db,"INSERT INTO usage_metrics(day,metric,total) VALUES(?,?,?) ON CONFLICT(day,metric) DO UPDATE SET total=MAX(0,total+excluded.total) RETURNING total",day,metric,delta);
+}
+async function recordRankingMetric(env,kv,day) {
+  const db = counterDb(env);
+  if (!db) return incrementUsageMetric(kv,day,"ranking_fetches");
+  // Analytics must not prevent weather/rank UI display if telemetry fails.
+  try { await d1MetricStatement(db,day,"ranking_fetches").run(); } catch(e) { console.warn("[metrics] ranking",String(e?.message||e)); }
+}
+async function handleD1UsagePing(request,env,kvStats) {
+  const db=counterDb(env), url=new URL(request.url), body=await request.json().catch(()=>({}));
+  const day=getJstDay(), reason=normalizeUsageReason(url.searchParams.get("r")||body?.reason||"");
+  const raw=String(url.searchParams.get("d")||body?.deviceId||"anonymous");
+  const device=raw.trim().replace(/[^\w\-:.]/g,"_").slice(0,128)||"anonymous";
+  const stmts=[d1Stmt(db,"INSERT INTO usage_seen(day,device_id,live) VALUES(?,?,1) ON CONFLICT(day,device_id) DO NOTHING RETURNING device_id",day,device)];
+  if(reason==="weather_search") stmts.push(d1MetricStatement(db,day,"weather_search_count"));
+  stmts.push(d1Stmt(db,"SELECT total FROM usage_metrics WHERE day=? AND metric='users'",day));
+  const out=await db.batch(stmts);
+  return json({ok:true,day,unique:!!out[0].results?.length,dau:nCount(out[out.length-1].results?.[0]?.total),reason},200,kvStats,request);
+}
+async function handleD1WeatherSearch(request,env,kvStats) {
+  const day=getJstDay(), out=await d1MetricStatement(counterDb(env),day,"weather_search_count").all();
+  return json({ok:true,day,weatherSearchCount:nCount(out.results?.[0]?.total)},200,kvStats,request);
+}
+async function handleD1AdminUsage(request,env,kvStats) {
+  if(!ensureAdmin(request,env)) return json({ok:false,error:"forbidden"},403,kvStats,request);
+  const day=parseDayOrToday(new URL(request.url).searchParams.get("day"));
+  const out=await d1Stmt(counterDb(env),"SELECT metric,total FROM usage_metrics WHERE day=?",day).all();
+  const map=new Map((out.results||[]).map(x=>[x.metric,nCount(x.total)]));
+  const dauToday=map.get("users")||0, weatherSearches=Math.max(map.get("weather_search_count")||0,map.get("weather_searches")||0),
+    likes=map.get("likes")||0, rankingFetches=map.get("ranking_fetches")||0;
+  return json({ok:true,day,dauToday,users:dauToday,weatherSearches,weatherSearchCount:weatherSearches,
+    likes,likeCount:likes,rankingFetches,usage:{day,users:dauToday,weatherSearches,likes,rankingFetches}},200,kvStats,request);
+}
+
+async function handleForecastProxy(request, { kvStats }) {
+  const url = new URL(request.url);
+  const a=url.searchParams.get("lat"), b=url.searchParams.get("lon");
+  const lat=Number(a),lon=Number(b);
+  if(a===null||b===null||!a.trim()||!b.trim()||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180) {
+    return json({ok:false,error:"invalid_coordinates"},400,kvStats,request);
+  }
+  const upstream=new URL("https://api.open-meteo.com/v1/forecast");
+  upstream.searchParams.set("latitude",String(lat));
+  upstream.searchParams.set("longitude",String(lon));
+  upstream.searchParams.set("hourly","precipitation_probability");
+  upstream.searchParams.set("timezone","auto");
+  upstream.searchParams.set("forecast_days","2");
+  try {
+    const res=await fetch(upstream.toString(),{method:"GET",cf:{cacheEverything:true,cacheTtlByStatus:{"200-299":300,"400-599":0}}});
+    if(!res.ok)return json({ok:false,error:"forecast_upstream",status:res.status},res.status===429?429:502,kvStats,request);
+    const data=await res.json();
+    if(!Array.isArray(data.hourly?.time)||!Array.isArray(data.hourly?.precipitation_probability))throw new Error("invalid_forecast");
+    kvStats.status=200;
+    return new Response(JSON.stringify(data),{status:200,headers:{"content-type":"application/json; charset=utf-8","cache-control":"public,max-age=60",...corsHeaders(request)}});
+  } catch(e) { return json({ok:false,error:"forecast_unavailable"},502,kvStats,request); }
 }
